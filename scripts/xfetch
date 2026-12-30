@@ -13,8 +13,9 @@ GATEWAY_BASE="${GATEWAY_BASE%/}"
 
 TOKEN="${XFETCH_TOKEN:-}"
 if [ -z "$TOKEN" ] && [ -r "${SCRIPT_DIR}/xfetch.token" ]; then
-  TOKEN="$(tr -d ' \t\r\n' < "${SCRIPT_DIR}/xfetch.token")"
+  TOKEN="$(cat "${SCRIPT_DIR}/xfetch.token")"
 fi
+TOKEN="$(printf '%s' "$TOKEN" | tr -d ' \t\r\n')"
 
 if [ -z "$GATEWAY_BASE" ]; then
   echo "xfetch: missing gateway URL (set XFETCH_GATEWAY or create ${SCRIPT_DIR}/xfetch.gateway)" >&2
@@ -158,5 +159,5 @@ CURL_BIN="${XFETCH_CURL_BIN:-curl}"
 # -q MUST be first to disable ~/.curlrc.
 # Token & security policy are passed via process substitution so stdin stays free and token stays out of argv.
 exec "$CURL_BIN" -q -sS \
-  -K <(printf 'header = "X-Proxy-Token: %s"\nproto = "=https"\nno-location\nconnect-timeout = 15\n' "$TOKEN") \
+  -K <(printf 'header = "X-Proxy-Token: %s"\nproto = "=https"\nno-location\ngloboff\nconnect-timeout = 15\n' "$TOKEN") \
   "${args[@]}"

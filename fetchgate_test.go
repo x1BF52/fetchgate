@@ -196,6 +196,29 @@ func TestSSRFGuardDialContextOffline(t *testing.T) {
 	if _, err := g.DialContext(context.Background(), "tcp", "safe.example:8443"); !errors.Is(err, errInvalidPort) {
 		t.Fatalf("expected errInvalidPort, got %v", err)
 	}
+
+	// 4. Literal public IP dials directly; literal private IP is blocked
+	dialedAddr = ""
+	connLit, err := g.DialContext(context.Background(), "tcp", "1.1.1.1:443")
+	if err != nil {
+		t.Fatalf("unexpected literal public IP dial error: %v", err)
+	}
+	_ = connLit.Close()
+	if dialedAddr != "1.1.1.1:443" {
+		t.Errorf("literal dialedAddr = %q, want 1.1.1.1:443", dialedAddr)
+	}
+	if _, err := g.DialContext(context.Background(), "tcp", "127.0.0.1:80"); !errors.Is(err, errBlockedTarget) {
+		t.Fatalf("expected errBlockedTarget for literal 127.0.0.1, got %v", err)
+	}
+
+	// 5. parseIPOrPrefix on wide IPv4-mapped IPv6 CIDR must not collapse into 0.0.0.0/0
+	pfx, err := parseIPOrPrefix("::ffff:0:0/80")
+	if err != nil {
+		t.Fatalf("parseIPOrPrefix failed: %v", err)
+	}
+	if pfx.Addr().Is4() {
+		t.Fatalf("expected IPv6 prefix preserved for ::ffff:0:0/80, got IPv4 %s", pfx)
+	}
 }
 
 func TestValidateTargetHostPort(t *testing.T) {
@@ -519,5 +542,83 @@ func TestRangeAndSSEPassthrough(t *testing.T) {
 	gw.ServeHTTP(recSSE, reqSSE)
 	if recSSE.Code != http.StatusOK || !recSSE.Flushed || recSSE.Body.String() != "data: hi\n\n" {
 		t.Fatalf("SSE passthrough failed: code=%d flushed=%v body=%q", recSSE.Code, recSSE.Flushed, recSSE.Body.String())
+	}
+}
+
+func TestRedirectEdgeCasesAndChunked413(t *testing.T) {
+	// 1. MAX_REDIRECTS=0 passes 302 through without following or returning 502
+	cfg0 := testConfig()
+	cfg0.MaxRedirects = 0
+	gw0 := newGateway(cfg0, newSSRFGuard(cfg0))
+	gw0.roundTripper = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"https://next.example/target"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+	req0 := httptest.NewRequest("GET", "https://fetch.example.com/p/https/origin.example/start", nil)
+	req0.Header.Set("X-Proxy-Token", "secret-token-1234567890abcdef")
+	rec0 := httptest.NewRecorder()
+	gw0.ServeHTTP(rec0, req0)
+	if rec0.Code != http.StatusFound || rec0.Header().Get("Location") != "https://next.example/target" {
+		t.Fatalf("MAX_REDIRECTS=0 got status=%d loc=%q, want 302", rec0.Code, rec0.Header().Get("Location"))
+	}
+
+	// 2. Exceeding MAX_REDIRECTS returns 502
+	cfg1 := testConfig()
+	cfg1.MaxRedirects = 1
+	gw1 := newGateway(cfg1, newSSRFGuard(cfg1))
+	gw1.roundTripper = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"https://origin.example/loop"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+	reqLoop := httptest.NewRequest("GET", "https://fetch.example.com/p/https/origin.example/start", nil)
+	reqLoop.Header.Set("X-Proxy-Token", "secret-token-1234567890abcdef")
+	recLoop := httptest.NewRecorder()
+	gw1.ServeHTTP(recLoop, reqLoop)
+	if recLoop.Code != http.StatusBadGateway {
+		t.Fatalf("redirect loop got status=%d, want 502", recLoop.Code)
+	}
+
+	// 3. Non-GET/HEAD (POST) receiving 307 returns 307 without replaying body
+	postCalls := 0
+	gw1.roundTripper = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		postCalls++
+		return &http.Response{
+			StatusCode: http.StatusTemporaryRedirect,
+			Header:     http.Header{"Location": []string{"https://origin.example/other"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+	reqPost := httptest.NewRequest("POST", "https://fetch.example.com/p/https/origin.example/submit", strings.NewReader("payload"))
+	reqPost.Header.Set("X-Proxy-Token", "secret-token-1234567890abcdef")
+	recPost := httptest.NewRecorder()
+	gw1.ServeHTTP(recPost, reqPost)
+	if recPost.Code != http.StatusTemporaryRedirect || postCalls != 1 {
+		t.Fatalf("POST 307 got status=%d calls=%d, want 307 and 1 call", recPost.Code, postCalls)
+	}
+
+	// 4. Chunked (unknown ContentLength=-1) upload exceeding MaxRequestBodyBytes returns 413 via MaxBytesReader
+	cfgChunk := testConfig()
+	cfgChunk.MaxRequestBodyBytes = 32
+	gwChunk := newGateway(cfgChunk, newSSRFGuard(cfgChunk))
+	gwChunk.roundTripper = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		_, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	reqChunk := httptest.NewRequest("POST", "https://fetch.example.com/p/https/origin.example/upload", strings.NewReader(strings.Repeat("x", 100)))
+	reqChunk.ContentLength = -1 // simulate chunked transfer
+	reqChunk.Header.Set("X-Proxy-Token", "secret-token-1234567890abcdef")
+	recChunk := httptest.NewRecorder()
+	gwChunk.ServeHTTP(recChunk, reqChunk)
+	if recChunk.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked oversized upload got status=%d, want 413", recChunk.Code)
 	}
 }

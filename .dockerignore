@@ -4,8 +4,13 @@ README.md
 LICENSE
 compose.yaml
 env
+.env
 env.example
 scripts
 *_test.go
 *.token
+**/*.token
 *.gateway
+**/*.gateway
+*.bak
+*.bak.*

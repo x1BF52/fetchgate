@@ -31,6 +31,7 @@ grep -q 'ARGV: -q -sS -K .* -fsS https://fetch.example.com/p/https/api.github.co
 grep -q 'header = "X-Proxy-Token: test-token-1234567890abcdef123456"' <<< "$out"
 grep -q 'proto = "=https"' <<< "$out"
 grep -q '^no-location$' <<< "$out"
+grep -q '^globoff$' <<< "$out"
 
 # 2. Allowlisted value option with URL inside header is not rewritten
 out="$("$XFETCH" -X POST -H "X-Origin: https://untouched.example" --data-raw '{"a":1}' -- https://httpbin.org/post)"
