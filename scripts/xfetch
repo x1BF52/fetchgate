@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve real script directory so symlinked installations still find sibling config files.
+SCRIPT_REAL="$(readlink -f "$0")"
+SCRIPT_DIR="$(dirname "$SCRIPT_REAL")"
+
+GATEWAY_BASE="${XFETCH_GATEWAY:-}"
+if [ -z "$GATEWAY_BASE" ] && [ -r "${SCRIPT_DIR}/xfetch.gateway" ]; then
+  GATEWAY_BASE="$(tr -d ' \t\r\n' < "${SCRIPT_DIR}/xfetch.gateway")"
+fi
+GATEWAY_BASE="${GATEWAY_BASE%/}"
+
+TOKEN="${XFETCH_TOKEN:-}"
+if [ -z "$TOKEN" ] && [ -r "${SCRIPT_DIR}/xfetch.token" ]; then
+  TOKEN="$(tr -d ' \t\r\n' < "${SCRIPT_DIR}/xfetch.token")"
+fi
+
+if [ -z "$GATEWAY_BASE" ]; then
+  echo "xfetch: missing gateway URL (set XFETCH_GATEWAY or create ${SCRIPT_DIR}/xfetch.gateway)" >&2
+  exit 1
+fi
+if [ -z "$TOKEN" ]; then
+  echo "xfetch: missing token (set XFETCH_TOKEN or create ${SCRIPT_DIR}/xfetch.token)" >&2
+  exit 1
+fi
+
+# Reject unsafe characters in token before writing curl -K config.
+case "$TOKEN" in
+  *\"*|*\\*|*$'\n'*|*$'\r'*)
+    echo "xfetch: invalid characters in token" >&2
+    exit 1
+    ;;
+esac
+
+if [ "$#" -eq 0 ]; then
+  echo "Usage: xfetch [curl-options...] <http(s)://url> [...]" >&2
+  exit 2
+fi
+
+rewrite_url() {
+  local raw="$1"
+  case "$raw" in
+    https://*) printf '%s/p/https/%s' "$GATEWAY_BASE" "${raw#https://}" ;;
+    http://*)  printf '%s/p/http/%s'  "$GATEWAY_BASE" "${raw#http://}" ;;
+    *)         return 1 ;;
+  esac
+}
+
+args=()
+url_count=0
+skip_next=0
+after_dd=0
+
+for arg in "$@"; do
+  if [ "$skip_next" -eq 1 ]; then
+    args+=("$arg")
+    skip_next=0
+    continue
+  fi
+
+  if [ "$after_dd" -eq 0 ]; then
+    case "$arg" in
+      --)
+        after_dd=1
+        args+=("$arg")
+        continue
+        ;;
+      # Strip client-side redirect flags; gateway performs SSRF-checked redirects server-side.
+      -L|--location|--location-trusted)
+        continue
+        ;;
+      # Reject options (including short clusters containing K/x) that could redirect or dump X-Proxy-Token.
+      -K|--config|--config=*|-x|--proxy|--proxy=*|--connect-to|--connect-to=*|--trace|--trace=*|--trace-ascii|--trace-ascii=*|--proto|--proto=*|--proto-redir|--proto-redir=*|-[Kx]*|-[a-zA-Z]*[Kx]*)
+        echo "xfetch: disallowed option: $arg" >&2
+        exit 2
+        ;;
+      --url=https://*| --url=http://*)
+        rewritten="$(rewrite_url "${arg#--url=}")"
+        args+=("--url=${rewritten}")
+        url_count=$((url_count + 1))
+        continue
+        ;;
+      --url=*)
+        echo "xfetch: unsupported URL scheme in $arg" >&2
+        exit 2
+        ;;
+      --url)
+        args+=("$arg")
+        continue
+        ;;
+      # Options that take a value argument; never rewrite their value even if it looks like a URL.
+      -H|--header|-d|--data|--data-raw|--data-binary|--data-urlencode|--json|-F|--form|--form-string|-o|--output|--output-dir|-D|--dump-header|-u|--user|-A|--user-agent|-e|--referer|-b|--cookie|-c|--cookie-jar|-X|--request|--connect-timeout|-m|--max-time|-r|--range|-T|--upload-file|-w|--write-out|--cacert|--cert|--key|--resolve|--url-query|--oauth2-bearer)
+        args+=("$arg")
+        skip_next=1
+        continue
+        ;;
+      # Strip 'L' only from safe boolean short-flag clusters (e.g. -sSL, -fsSL, -iL).
+      -[fsSiILv]*)
+        if [[ "$arg" =~ ^-[fsSiIL]+$ && "$arg" == *L* ]]; then
+          cleaned="${arg//L/}"
+          if [ "$cleaned" != "-" ]; then
+            args+=("$cleaned")
+          fi
+          continue
+        fi
+        ;;
+    esac
+  fi
+
+  if rewritten="$(rewrite_url "$arg")"; then
+    args+=("$rewritten")
+    url_count=$((url_count + 1))
+  elif [[ "$arg" == *"://"* ]]; then
+    echo "xfetch: unsupported URL scheme: $arg" >&2
+    exit 2
+  else
+    args+=("$arg")
+  fi
+done
+
+if [ "$url_count" -eq 0 ]; then
+  echo "xfetch: no http:// or https:// URL provided" >&2
+  exit 2
+fi
+
+# Pass token & policy via process substitution config so stdin stays free and token stays out of argv.
+exec curl -sS -K <(printf 'header = "X-Proxy-Token: %s"\nproto = "=https"\nno-location\n' "$TOKEN") "${args[@]}"

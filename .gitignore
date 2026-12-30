@@ -1,0 +1,11 @@
+# Binaries & build artifacts
+/fetchgate
+ca-certificates.crt
+
+# Secrets & local runtime files
+env
+.env
+*.token
+*.gateway
+*.bak
+*.bak.*
