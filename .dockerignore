@@ -1,0 +1,11 @@
+.git
+.github
+README.md
+LICENSE
+compose.yaml
+env
+env.example
+scripts
+*_test.go
+*.token
+*.gateway

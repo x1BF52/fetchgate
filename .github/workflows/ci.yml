@@ -16,4 +16,7 @@ jobs:
       - run: go vet ./...
       - run: go test -v -race ./...
       - run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o fetchgate .
-      - run: bash -n scripts/xfetch
+      - run: bash -n scripts/xfetch scripts/test_xfetch.sh
+      - run: shellcheck scripts/xfetch scripts/test_xfetch.sh
+      - run: bash scripts/test_xfetch.sh
+      - run: docker build -t fetchgate:ci .

@@ -61,9 +61,9 @@ func main() {
 		}()
 	}
 
-	log.Printf("fetchgate starting listen=%s health=%s tokens=%d path_token=%v blocked_cidrs=%d allow_ipv6=%v",
+	log.Printf("fetchgate starting listen=%s health=%s tokens=%d path_token=%v max_concurrent=%d max_redirects=%d max_body=%d blocked_cidrs=%d allow_ipv6=%v",
 		cfg.ListenAddr, cfg.HealthListenAddr, len(cfg.ProxyTokenHashes), cfg.AllowPathToken,
-		len(cfg.BlockedPrefixes), cfg.AllowIPv6)
+		cfg.MaxConcurrent, cfg.MaxRedirects, cfg.MaxRequestBodyBytes, len(cfg.BlockedPrefixes), cfg.AllowIPv6)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -107,6 +107,11 @@ func runHealthcheck() int {
 	if addr == "" {
 		fmt.Fprintln(os.Stderr, "healthcheck disabled: HEALTH_LISTEN_ADDR is empty")
 		return 1
+	}
+	if strings.HasPrefix(addr, ":") {
+		addr = "127.0.0.1" + addr
+	} else if strings.HasPrefix(addr, "0.0.0.0:") {
+		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Get(fmt.Sprintf("http://%s/healthz", addr))

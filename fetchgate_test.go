@@ -1,26 +1,86 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testConfig() *Config {
 	pfx4, _ := parseIPOrPrefix("93.184.216.34")
 	pfx6, _ := parseIPOrPrefix("2606:2800:220:1:248:1893:25c8:1946")
 	return &Config{
-		ProxyTokenHashes:    [][sha256.Size]byte{sha256.Sum256([]byte("secret-token-1234567890abcdef"))},
-		AllowPathToken:      true,
-		BlockedPrefixes:     []netip.Prefix{pfx4, pfx6},
-		AllowIPv6:           false,
-		MaxRedirects:        5,
-		MaxConcurrent:       16,
-		MaxRequestBodyBytes: 10 << 20,
+		ListenAddr:            ":8081",
+		HealthListenAddr:      "127.0.0.1:18081",
+		ProxyTokenHashes:      [][sha256.Size]byte{sha256.Sum256([]byte("secret-token-1234567890abcdef"))},
+		AllowPathToken:        true,
+		BlockedPrefixes:       []netip.Prefix{pfx4, pfx6},
+		AllowIPv6:             false,
+		MaxRedirects:          5,
+		MaxConcurrent:         16,
+		MaxRequestBodyBytes:   1024,
+		DialTimeout:           5 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+	}
+}
+
+func TestLoadConfigStrictValidation(t *testing.T) {
+	// Reject empty tokens
+	t.Setenv("PROXY_TOKEN", "")
+	t.Setenv("PROXY_TOKENS", "")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected error when no token is configured")
+	}
+
+	// Reject placeholder token
+	t.Setenv("PROXY_TOKEN", "replace-with-openssl-rand-hex-32")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected error for placeholder token")
+	}
+
+	// Reject short token
+	t.Setenv("PROXY_TOKEN", "too-short")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected error for short token")
+	}
+
+	// Reject malformed integer instead of silent fallback
+	t.Setenv("PROXY_TOKEN", "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6")
+	t.Setenv("MAX_CONCURRENT", "not-a-number")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected error for malformed MAX_CONCURRENT")
+	}
+
+	// Reject non-positive MAX_REQUEST_BODY_BYTES
+	t.Setenv("MAX_CONCURRENT", "16")
+	t.Setenv("MAX_REQUEST_BODY_BYTES", "0")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected error for MAX_REQUEST_BODY_BYTES=0")
+	}
+
+	// Valid configuration loads cleanly with conservative default
+	t.Setenv("MAX_CONCURRENT", "")
+	t.Setenv("MAX_REQUEST_BODY_BYTES", "")
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("unexpected loadConfig error: %v", err)
+	}
+	if cfg.MaxConcurrent != 16 {
+		t.Errorf("default MaxConcurrent = %d, want 16", cfg.MaxConcurrent)
+	}
+	if cfg.AllowPathToken {
+		t.Errorf("default AllowPathToken = true, want false")
 	}
 }
 
@@ -43,18 +103,18 @@ func TestSSRFGuardIsIPAllowed(t *testing.T) {
 		"224.0.0.1",
 		"240.0.0.1",
 		"255.255.255.255",
-		"93.184.216.34",                        // blocked host public IPv4
-		"::1",                                  // IPv6 loopback
-		"::127.0.0.1",                          // IPv4-compatible IPv6
-		"::ffff:127.0.0.1",                     // IPv4-mapped loopback
-		"::ffff:172.18.0.1",                    // IPv4-mapped RFC1918
-		"::ffff:93.184.216.34",                 // IPv4-mapped blocked public IP
-		"2606:2800:220:1:248:1893:25c8:1946",   // blocked host public IPv6
-		"2606:4700:4700::1111", // public IPv6 blocked when AllowIPv6=false
-		"fc00::1",              // ULA
-		"fe80::1",              // link-local
-		"fec0::1",              // deprecated site-local
-		"64:ff9b::1.1.1.1",     // NAT64
+		"93.184.216.34",                      // blocked host public IPv4
+		"::1",                                // IPv6 loopback
+		"::127.0.0.1",                        // IPv4-compatible IPv6
+		"::ffff:127.0.0.1",                   // IPv4-mapped loopback
+		"::ffff:172.18.0.1",                  // IPv4-mapped RFC1918
+		"::ffff:93.184.216.34",               // IPv4-mapped blocked public IP
+		"2606:2800:220:1:248:1893:25c8:1946", // blocked host public IPv6
+		"2606:4700:4700::1111",               // public IPv6 blocked when AllowIPv6=false
+		"fc00::1",                            // ULA
+		"fe80::1",                            // link-local
+		"fec0::1",                            // deprecated site-local
+		"64:ff9b::1.1.1.1",                   // NAT64
 	}
 	for _, s := range blocked {
 		addr := netip.MustParseAddr(s)
@@ -85,6 +145,56 @@ func TestSSRFGuardIsIPAllowed(t *testing.T) {
 		if g6.IsIPAllowed(netip.MustParseAddr(stillBlocked)) {
 			t.Errorf("expected %s still blocked when AllowIPv6=true", stillBlocked)
 		}
+	}
+}
+
+type stubResolver struct {
+	ips []netip.Addr
+	err error
+}
+
+func (s stubResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return s.ips, s.err
+}
+
+func TestSSRFGuardDialContextOffline(t *testing.T) {
+	cfg := testConfig()
+	g := newSSRFGuard(cfg)
+
+	var dialedAddr string
+	g.dialFn = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialedAddr = address
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+
+	// 1. Mixed public + private DNS records must be rejected entirely (no dial)
+	g.resolver = stubResolver{ips: []netip.Addr{
+		netip.MustParseAddr("1.1.1.1"),
+		netip.MustParseAddr("127.0.0.1"),
+	}}
+	if _, err := g.DialContext(context.Background(), "tcp", "mixed.example:443"); !errors.Is(err, errBlockedTarget) {
+		t.Fatalf("expected errBlockedTarget for mixed records, got %v", err)
+	}
+	if dialedAddr != "" {
+		t.Fatalf("expected no dial attempt on blocked DNS, got %s", dialedAddr)
+	}
+
+	// 2. All-public DNS records dial the validated literal IP directly
+	g.resolver = stubResolver{ips: []netip.Addr{netip.MustParseAddr("1.1.1.1")}}
+	conn, err := g.DialContext(context.Background(), "tcp", "safe.example:443")
+	if err != nil {
+		t.Fatalf("unexpected dial error: %v", err)
+	}
+	_ = conn.Close()
+	if dialedAddr != "1.1.1.1:443" {
+		t.Errorf("dialedAddr = %q, want 1.1.1.1:443", dialedAddr)
+	}
+
+	// 3. Disallowed port is blocked even before DNS
+	if _, err := g.DialContext(context.Background(), "tcp", "safe.example:8443"); !errors.Is(err, errInvalidPort) {
+		t.Fatalf("expected errInvalidPort, got %v", err)
 	}
 }
 
@@ -129,7 +239,6 @@ func TestValidateTargetHostPort(t *testing.T) {
 func TestRouteResolution(t *testing.T) {
 	cfg := testConfig()
 
-	// Stealth 404 without token, bad token, root, or non-proxy paths
 	for _, raw := range []string{
 		"https://fetch.example.com/",
 		"https://fetch.example.com/gh/org/repo",
@@ -147,15 +256,23 @@ func TestRouteResolution(t *testing.T) {
 		t.Fatalf("expected nil plan with wrong token, got %+v", plan)
 	}
 
-	// Valid header token + RawPath %2F preservation
-	rGood := httptest.NewRequest("GET", "https://fetch.example.com/p/https/example.com/a%2Fb/c?k=1&v=2", nil)
+	// Valid header token + RawPath %2F preservation + duplicate query params
+	rGood := httptest.NewRequest("GET", "https://fetch.example.com/p/https/example.com/a%2Fb/c?k=1&k=2&v=3", nil)
 	rGood.Header.Set("X-Proxy-Token", "secret-token-1234567890abcdef")
 	plan := resolveRoute(cfg, rGood)
 	if plan == nil {
 		t.Fatalf("expected valid plan, got nil")
 	}
-	if got := plan.TargetURL.String(); got != "https://example.com/a%2Fb/c?k=1&v=2" {
-		t.Errorf("target URL = %q, want %q", got, "https://example.com/a%2Fb/c?k=1&v=2")
+	if got := plan.TargetURL.String(); got != "https://example.com/a%2Fb/c?k=1&k=2&v=3" {
+		t.Errorf("target URL = %q, want %q", got, "https://example.com/a%2Fb/c?k=1&k=2&v=3")
+	}
+
+	// ForceQuery preservation (trailing '?')
+	rFQ := httptest.NewRequest("GET", "https://fetch.example.com/p/https/example.com/path?", nil)
+	rFQ.Header.Set("X-Proxy-Token", "secret-token-1234567890abcdef")
+	planFQ := resolveRoute(cfg, rFQ)
+	if planFQ == nil || !planFQ.TargetURL.ForceQuery || planFQ.TargetURL.String() != "https://example.com/path?" {
+		t.Fatalf("ForceQuery not preserved: %+v", planFQ)
 	}
 
 	// Valid path token when enabled; rejected when disabled
@@ -184,6 +301,7 @@ func TestControlledRedirectsAndHeaderSanitization(t *testing.T) {
 		proxyTok  string
 		cookie    string
 		cfWarp    string
+		xFwdAny   string
 		customHop string
 	}
 	var hops []hopLog
@@ -196,6 +314,7 @@ func TestControlledRedirectsAndHeaderSanitization(t *testing.T) {
 			proxyTok:  req.Header.Get("X-Proxy-Token"),
 			cookie:    req.Header.Get("Cookie"),
 			cfWarp:    req.Header.Get("Cf-Warp-Tag-Id"),
+			xFwdAny:   req.Header.Get("X-Forwarded-Custom"),
 			customHop: req.Header.Get("X-Secret-Hop"),
 		})
 		switch len(hops) {
@@ -230,6 +349,7 @@ func TestControlledRedirectsAndHeaderSanitization(t *testing.T) {
 	req.Header.Set("X-Api-Key", "api-key-123")
 	req.Header.Set("Cookie", "session=leak")
 	req.Header.Set("Cf-Warp-Tag-Id", "should-strip")
+	req.Header.Set("X-Forwarded-Custom", "should-strip")
 	req.Header.Set("Connection", "X-Secret-Hop")
 	req.Header.Set("X-Secret-Hop", "should-be-stripped")
 
@@ -245,7 +365,7 @@ func TestControlledRedirectsAndHeaderSanitization(t *testing.T) {
 	if hops[0].auth != "Bearer top-secret" || hops[0].apiKey != "api-key-123" {
 		t.Errorf("hop 1 missing auth headers: %+v", hops[0])
 	}
-	if hops[0].proxyTok != "" || hops[0].cookie != "" || hops[0].cfWarp != "" || hops[0].customHop != "" {
+	if hops[0].proxyTok != "" || hops[0].cookie != "" || hops[0].cfWarp != "" || hops[0].xFwdAny != "" || hops[0].customHop != "" {
 		t.Errorf("hop 1 leaked stripped headers: %+v", hops[0])
 	}
 	if hops[1].auth != "" || hops[1].apiKey != "" {
@@ -295,5 +415,109 @@ func TestControlledRedirectsAndHeaderSanitization(t *testing.T) {
 	gw.ServeHTTP(recPort, reqPort)
 	if recPort.Code != http.StatusForbidden {
 		t.Errorf("redirect to port 25244 status = %d, want 403", recPort.Code)
+	}
+}
+
+func TestEarly413OnOversizedBody(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxRequestBodyBytes = 100
+	gw := newGateway(cfg, newSSRFGuard(cfg))
+
+	called := false
+	gw.roundTripper = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		called = true
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+
+	req := httptest.NewRequest("POST", "https://fetch.example.com/p/https/origin.example/upload", bytes.NewReader(make([]byte, 200)))
+	req.Header.Set("X-Proxy-Token", "secret-token-1234567890abcdef")
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", rec.Code)
+	}
+	if called {
+		t.Fatal("upstream RoundTrip should not be called when known Content-Length exceeds limit")
+	}
+}
+
+type failingReader struct {
+	sent bool
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if !f.sent {
+		f.sent = true
+		n := copy(p, "partial-data")
+		return n, nil
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
+func TestStreamInterruptedAbortsHandler(t *testing.T) {
+	cfg := testConfig()
+	gw := newGateway(cfg, newSSRFGuard(cfg))
+	gw.roundTripper = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/octet-stream"}},
+			Body:       io.NopCloser(&failingReader{}),
+		}, nil
+	})
+
+	req := httptest.NewRequest("GET", "https://fetch.example.com/p/https/origin.example/file.bin", nil)
+	req.Header.Set("X-Proxy-Token", "secret-token-1234567890abcdef")
+	rec := httptest.NewRecorder()
+
+	defer func() {
+		r := recover()
+		if r != http.ErrAbortHandler {
+			t.Fatalf("expected panic(http.ErrAbortHandler) on stream error, got %v", r)
+		}
+	}()
+	gw.ServeHTTP(rec, req)
+}
+
+func TestRangeAndSSEPassthrough(t *testing.T) {
+	cfg := testConfig()
+	gw := newGateway(cfg, newSSRFGuard(cfg))
+
+	// Range 206 passthrough
+	var gotRange string
+	gw.roundTripper = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotRange = req.Header.Get("Range")
+		return &http.Response{
+			StatusCode: http.StatusPartialContent,
+			Header: http.Header{
+				"Content-Type":  []string{"application/octet-stream"},
+				"Content-Range": []string{"bytes 0-3/10"},
+			},
+			Body: io.NopCloser(strings.NewReader("0123")),
+		}, nil
+	})
+	req := httptest.NewRequest("GET", "https://fetch.example.com/p/https/origin.example/file.bin", nil)
+	req.Header.Set("X-Proxy-Token", "secret-token-1234567890abcdef")
+	req.Header.Set("Range", "bytes=0-3")
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPartialContent || gotRange != "bytes=0-3" || rec.Body.String() != "0123" {
+		t.Fatalf("Range passthrough failed: code=%d range=%q body=%q", rec.Code, gotRange, rec.Body.String())
+	}
+
+	// SSE streaming flush
+	gw.roundTripper = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("data: hi\n\n")),
+		}, nil
+	})
+	reqSSE := httptest.NewRequest("GET", "https://fetch.example.com/p/https/origin.example/events", nil)
+	reqSSE.Header.Set("X-Proxy-Token", "secret-token-1234567890abcdef")
+	recSSE := httptest.NewRecorder()
+	gw.ServeHTTP(recSSE, reqSSE)
+	if recSSE.Code != http.StatusOK || !recSSE.Flushed || recSSE.Body.String() != "data: hi\n\n" {
+		t.Fatalf("SSE passthrough failed: code=%d flushed=%v body=%q", recSSE.Code, recSSE.Flushed, recSSE.Body.String())
 	}
 }

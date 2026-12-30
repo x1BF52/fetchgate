@@ -16,12 +16,7 @@ services:
       - ./env
     environment:
       - GOMEMLIMIT=40MiB
-      - GOMAXPROCS=2
-      - LISTEN_ADDR=:8081
-      - HEALTH_LISTEN_ADDR=127.0.0.1:18081
-      - ALLOW_IPV6=false
-      - MAX_REDIRECTS=5
-      - MAX_CONCURRENT=64
+      - GOMAXPROCS=1
     ports:
       - "127.0.0.1:8081:8081"
     healthcheck:

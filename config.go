@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -11,6 +12,17 @@ import (
 	"strings"
 	"time"
 )
+
+const minTokenLen = 24
+
+var disallowedTokenPlaceholders = []string{
+	"replace-with",
+	"changeme",
+	"your-token",
+	"your_token",
+	"example",
+	"placeholder",
+}
 
 // Config holds all runtime settings for fetchgate (token-authenticated generic HTTP proxy).
 type Config struct {
@@ -30,41 +42,108 @@ type Config struct {
 }
 
 func loadConfig() (*Config, error) {
+	allowPathToken, err := envBoolStrict("ALLOW_PATH_TOKEN", false)
+	if err != nil {
+		return nil, err
+	}
+	allowIPv6, err := envBoolStrict("ALLOW_IPV6", false)
+	if err != nil {
+		return nil, err
+	}
+	maxRedirects, err := envIntStrict("MAX_REDIRECTS", 5)
+	if err != nil {
+		return nil, err
+	}
+	maxConcurrent, err := envIntStrict("MAX_CONCURRENT", 16)
+	if err != nil {
+		return nil, err
+	}
+	maxRequestBodyBytes, err := envInt64Strict("MAX_REQUEST_BODY_BYTES", 100<<20)
+	if err != nil {
+		return nil, err
+	}
+	dialTimeout, err := envDurationStrict("DIAL_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	tlsTimeout, err := envDurationStrict("TLS_HANDSHAKE_TIMEOUT", 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	respHeaderTimeout, err := envDurationStrict("RESPONSE_HEADER_TIMEOUT", 120*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	idleConnTimeout, err := envDurationStrict("IDLE_CONN_TIMEOUT", 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		ListenAddr:            envString("LISTEN_ADDR", ":8081"),
 		HealthListenAddr:      envString("HEALTH_LISTEN_ADDR", "127.0.0.1:18081"),
-		AllowPathToken:        envBool("ALLOW_PATH_TOKEN", false),
-		AllowIPv6:             envBool("ALLOW_IPV6", false),
-		MaxRedirects:          envInt("MAX_REDIRECTS", 5),
-		MaxConcurrent:         envInt("MAX_CONCURRENT", 64),
-		MaxRequestBodyBytes:   envInt64("MAX_REQUEST_BODY_BYTES", 100<<20), // 100 MiB (matches CF Tunnel)
-		DialTimeout:           envDuration("DIAL_TIMEOUT", 10*time.Second),
-		TLSHandshakeTimeout:   envDuration("TLS_HANDSHAKE_TIMEOUT", 10*time.Second),
-		ResponseHeaderTimeout: envDuration("RESPONSE_HEADER_TIMEOUT", 120*time.Second),
-		IdleConnTimeout:       envDuration("IDLE_CONN_TIMEOUT", 60*time.Second),
+		AllowPathToken:        allowPathToken,
+		AllowIPv6:             allowIPv6,
+		MaxRedirects:          maxRedirects,
+		MaxConcurrent:         maxConcurrent,
+		MaxRequestBodyBytes:   maxRequestBodyBytes,
+		DialTimeout:           dialTimeout,
+		TLSHandshakeTimeout:   tlsTimeout,
+		ResponseHeaderTimeout: respHeaderTimeout,
+		IdleConnTimeout:       idleConnTimeout,
 	}
 
+	if cfg.ListenAddr == "" {
+		return nil, errors.New("LISTEN_ADDR must not be empty")
+	}
 	if cfg.MaxRedirects < 0 || cfg.MaxRedirects > 10 {
 		return nil, fmt.Errorf("MAX_REDIRECTS must be between 0 and 10, got %d", cfg.MaxRedirects)
 	}
-	if cfg.MaxConcurrent < 1 {
-		return nil, fmt.Errorf("MAX_CONCURRENT must be >= 1, got %d", cfg.MaxConcurrent)
+	if cfg.MaxConcurrent < 1 || cfg.MaxConcurrent > 1024 {
+		return nil, fmt.Errorf("MAX_CONCURRENT must be between 1 and 1024, got %d", cfg.MaxConcurrent)
+	}
+	if cfg.MaxRequestBodyBytes <= 0 {
+		return nil, fmt.Errorf("MAX_REQUEST_BODY_BYTES must be > 0, got %d", cfg.MaxRequestBodyBytes)
+	}
+	if cfg.DialTimeout <= 0 {
+		return nil, errors.New("DIAL_TIMEOUT must be > 0")
+	}
+	if cfg.TLSHandshakeTimeout <= 0 {
+		return nil, errors.New("TLS_HANDSHAKE_TIMEOUT must be > 0")
+	}
+	if cfg.ResponseHeaderTimeout <= 0 {
+		return nil, errors.New("RESPONSE_HEADER_TIMEOUT must be > 0")
+	}
+	if cfg.IdleConnTimeout <= 0 {
+		return nil, errors.New("IDLE_CONN_TIMEOUT must be > 0")
 	}
 
 	// Hash tokens to fixed 32-byte SHA-256 digests to prevent length timing leaks.
-	addToken := func(tok string) {
-		tok = strings.TrimSpace(tok)
-		if tok != "" {
-			cfg.ProxyTokenHashes = append(cfg.ProxyTokenHashes, sha256.Sum256([]byte(tok)))
+	addToken := func(envName, raw string) error {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			return nil
 		}
+		if err := validateTokenStrength(tok); err != nil {
+			return fmt.Errorf("invalid %s: %w", envName, err)
+		}
+		cfg.ProxyTokenHashes = append(cfg.ProxyTokenHashes, sha256.Sum256([]byte(tok)))
+		return nil
 	}
 	if rawTokens := strings.TrimSpace(os.Getenv("PROXY_TOKENS")); rawTokens != "" {
 		for _, part := range strings.Split(rawTokens, ",") {
-			addToken(part)
+			if err := addToken("PROXY_TOKENS", part); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if single := strings.TrimSpace(os.Getenv("PROXY_TOKEN")); single != "" {
-		addToken(single)
+		if err := addToken("PROXY_TOKEN", single); err != nil {
+			return nil, err
+		}
+	}
+	if len(cfg.ProxyTokenHashes) == 0 {
+		return nil, errors.New("PROXY_TOKEN or PROXY_TOKENS must be configured with at least one secret token")
 	}
 
 	// Parse explicit BLOCKED_IPS (IP or CIDR, e.g. host's own public IPv4/IPv6).
@@ -105,21 +184,29 @@ func loadConfig() (*Config, error) {
 	return cfg, nil
 }
 
+func validateTokenStrength(tok string) error {
+	if len(tok) < minTokenLen {
+		return fmt.Errorf("token must be at least %d characters", minTokenLen)
+	}
+	lower := strings.ToLower(tok)
+	for _, p := range disallowedTokenPlaceholders {
+		if strings.Contains(lower, p) {
+			return errors.New("placeholder token value is not allowed")
+		}
+	}
+	return nil
+}
+
 func parseIPOrPrefix(s string) (netip.Prefix, error) {
 	if strings.Contains(s, "/") {
 		p, err := netip.ParsePrefix(s)
 		if err != nil {
 			return netip.Prefix{}, err
 		}
-		addr := p.Addr().Unmap()
-		bits := p.Bits()
-		if p.Addr().Is4In6() {
-			bits -= 96
-			if bits < 0 {
-				bits = 0
-			}
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked(), nil
 		}
-		return netip.PrefixFrom(addr, bits).Masked(), nil
+		return p.Masked(), nil
 	}
 	addr, err := netip.ParseAddr(s)
 	if err != nil {
@@ -151,50 +238,50 @@ func envString(key, def string) string {
 	return def
 }
 
-func envBool(key string, def bool) bool {
+func envBoolStrict(key string, def bool) (bool, error) {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
-		return def
+		return def, nil
 	}
 	b, err := strconv.ParseBool(v)
 	if err != nil {
-		return def
+		return false, fmt.Errorf("invalid boolean %s=%q", key, v)
 	}
-	return b
+	return b, nil
 }
 
-func envInt(key string, def int) int {
+func envIntStrict(key string, def int) (int, error) {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
-		return def
+		return def, nil
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
-		return def
+		return 0, fmt.Errorf("invalid integer %s=%q", key, v)
 	}
-	return n
+	return n, nil
 }
 
-func envInt64(key string, def int64) int64 {
+func envInt64Strict(key string, def int64) (int64, error) {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
-		return def
+		return def, nil
 	}
 	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
-		return def
+		return 0, fmt.Errorf("invalid int64 %s=%q", key, v)
 	}
-	return n
+	return n, nil
 }
 
-func envDuration(key string, def time.Duration) time.Duration {
+func envDurationStrict(key string, def time.Duration) (time.Duration, error) {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
-		return def
+		return def, nil
 	}
 	d, err := time.ParseDuration(v)
 	if err != nil {
-		return def
+		return 0, fmt.Errorf("invalid duration %s=%q", key, v)
 	}
-	return d
+	return d, nil
 }

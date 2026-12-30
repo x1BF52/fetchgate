@@ -26,7 +26,7 @@ func resolveRoute(cfg *Config, r *http.Request) *RoutePlan {
 		if !cfg.VerifyToken(r.Header.Get("X-Proxy-Token")) {
 			return nil
 		}
-		target := parseGenericTarget(escPath[len("/p/"):], r.URL.RawQuery)
+		target := parseGenericTarget(escPath[len("/p/"):], r.URL.RawQuery, r.URL.ForceQuery)
 		if target == nil {
 			return nil
 		}
@@ -47,7 +47,7 @@ func resolveRoute(cfg *Config, r *http.Request) *RoutePlan {
 		if err != nil || !cfg.VerifyToken(tok) {
 			return nil
 		}
-		target := parseGenericTarget(after[slash+1:], r.URL.RawQuery)
+		target := parseGenericTarget(after[slash+1:], r.URL.RawQuery, r.URL.ForceQuery)
 		if target == nil {
 			return nil
 		}
@@ -61,7 +61,7 @@ func resolveRoute(cfg *Config, r *http.Request) *RoutePlan {
 }
 
 // parseGenericTarget parses "<scheme>/<host>[/<escapedRest>]" into a validated upstream URL.
-func parseGenericTarget(afterPrefix, rawQuery string) *url.URL {
+func parseGenericTarget(afterPrefix, rawQuery string, forceQuery bool) *url.URL {
 	slash1 := strings.IndexByte(afterPrefix, '/')
 	if slash1 <= 0 {
 		return nil
@@ -92,9 +92,10 @@ func parseGenericTarget(afterPrefix, rawQuery string) *url.URL {
 	}
 
 	u := &url.URL{
-		Scheme:   scheme,
-		Host:     hostOut,
-		RawQuery: rawQuery,
+		Scheme:     scheme,
+		Host:       hostOut,
+		RawQuery:   rawQuery,
+		ForceQuery: forceQuery,
 	}
 	if !setEscapedPath(u, escapedRest) {
 		return nil

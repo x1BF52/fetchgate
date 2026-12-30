@@ -15,39 +15,45 @@ var (
 	errInvalidPort   = errors.New("port not allowed")
 )
 
+type netIPResolver interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+type dialContextFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
 // Static non-global/special-purpose IP prefixes that must always be blocked.
 var reservedPrefixes = mustParsePrefixes([]string{
 	// IPv4 special ranges
-	"0.0.0.0/8",          // This host on this network
-	"10.0.0.0/8",         // RFC1918
-	"100.64.0.0/10",      // Shared Address Space / CGNAT (RFC6598)
-	"127.0.0.0/8",        // Loopback
-	"169.254.0.0/16",     // Link-Local / Cloud metadata
-	"172.16.0.0/12",      // RFC1918
-	"192.0.0.0/24",       // IETF Protocol Assignments
-	"192.0.2.0/24",       // TEST-NET-1
-	"192.88.99.0/24",     // 6to4 Relay Anycast
-	"192.168.0.0/16",     // RFC1918
-	"198.18.0.0/15",      // Benchmarking
-	"198.51.100.0/24",    // TEST-NET-2
-	"203.0.113.0/24",     // TEST-NET-3
-	"224.0.0.0/4",        // Multicast
-	"240.0.0.0/4",        // Reserved & Broadcast (includes 255.255.255.255/32)
+	"0.0.0.0/8",       // This host on this network
+	"10.0.0.0/8",      // RFC1918
+	"100.64.0.0/10",   // Shared Address Space / CGNAT (RFC6598)
+	"127.0.0.0/8",     // Loopback
+	"169.254.0.0/16",  // Link-Local / Cloud metadata
+	"172.16.0.0/12",   // RFC1918
+	"192.0.0.0/24",    // IETF Protocol Assignments
+	"192.0.2.0/24",    // TEST-NET-1
+	"192.88.99.0/24",  // 6to4 Relay Anycast
+	"192.168.0.0/16",  // RFC1918
+	"198.18.0.0/15",   // Benchmarking
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"224.0.0.0/4",     // Multicast
+	"240.0.0.0/4",     // Reserved & Broadcast (includes 255.255.255.255/32)
 	// IPv6 special ranges
-	"::/96",              // Unspecified, Loopback, and deprecated IPv4-compatible IPv6
-	"64:ff9b::/96",       // NAT64 well-known
-	"64:ff9b:1::/48",     // NAT64 local-use
-	"100::/64",           // Discard-Only
-	"2001::/32",          // Teredo
-	"2001:2::/48",        // Benchmarking
-	"2001:10::/28",       // Deprecated ORCHID
-	"2001:20::/28",       // ORCHIDv2
-	"2001:db8::/32",      // Documentation
-	"2002::/16",          // 6to4
-	"fc00::/7",           // Unique Local Address (ULA)
-	"fe80::/10",          // Link-Local
-	"fec0::/10",          // Deprecated Site-Local
-	"ff00::/8",           // Multicast
+	"::/96",          // Unspecified, Loopback, and deprecated IPv4-compatible IPv6
+	"64:ff9b::/96",   // NAT64 well-known
+	"64:ff9b:1::/48", // NAT64 local-use
+	"100::/64",       // Discard-Only
+	"2001::/32",      // Teredo
+	"2001:2::/48",    // Benchmarking
+	"2001:10::/28",   // Deprecated ORCHID
+	"2001:20::/28",   // ORCHIDv2
+	"2001:db8::/32",  // Documentation
+	"2002::/16",      // 6to4
+	"fc00::/7",       // Unique Local Address (ULA)
+	"fe80::/10",      // Link-Local
+	"fec0::/10",      // Deprecated Site-Local
+	"ff00::/8",       // Multicast
 })
 
 func mustParsePrefixes(list []string) []netip.Prefix {
@@ -62,19 +68,26 @@ func mustParsePrefixes(list []string) []netip.Prefix {
 type SSRFGuard struct {
 	allowIPv6       bool
 	blockedPrefixes []netip.Prefix
-	resolver        *net.Resolver
-	dialer          *net.Dialer
+	dialBudget      time.Duration
+	resolver        netIPResolver
+	dialFn          dialContextFunc
 }
 
 func newSSRFGuard(cfg *Config) *SSRFGuard {
+	budget := cfg.DialTimeout
+	if budget <= 0 {
+		budget = 10 * time.Second
+	}
+	d := &net.Dialer{
+		Timeout:   budget,
+		KeepAlive: 30 * time.Second,
+	}
 	return &SSRFGuard{
 		allowIPv6:       cfg.AllowIPv6,
 		blockedPrefixes: cfg.BlockedPrefixes,
+		dialBudget:      budget,
 		resolver:        net.DefaultResolver,
-		dialer: &net.Dialer{
-			Timeout:   cfg.DialTimeout,
-			KeepAlive: 30 * time.Second,
-		},
+		dialFn:          d.DialContext,
 	}
 }
 
@@ -123,7 +136,6 @@ func ValidateTargetHostPort(scheme, rawHost string) (host string, port string, e
 	h := rawHost
 	p := ""
 	if strings.HasPrefix(rawHost, "[") {
-		// Bracketed IPv6 literal
 		hp, pp, splitErr := net.SplitHostPort(rawHost)
 		if splitErr == nil {
 			h, p = hp, pp
@@ -154,13 +166,12 @@ func ValidateTargetHostPort(scheme, rawHost string) (host string, port string, e
 		return "", "", fmt.Errorf("%w: %s only allows port %s", errInvalidPort, scheme, expectedPort)
 	}
 
-	lower := strings.ToLower(strings.TrimSuffix(h, "."))
+	lower := strings.ToLower(strings.TrimRight(h, "."))
 	if lower == "" || lower == "localhost" || strings.HasSuffix(lower, ".localhost") ||
 		strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".internal") {
 		return "", "", fmt.Errorf("%w: blocked hostname", errBlockedTarget)
 	}
 
-	// Reject non-ASCII or control characters in hostnames.
 	for i := 0; i < len(h); i++ {
 		c := h[i]
 		if c <= 0x20 || c >= 0x7f {
@@ -171,8 +182,8 @@ func ValidateTargetHostPort(scheme, rawHost string) (host string, port string, e
 	return h, p, nil
 }
 
-// DialContext resolves the hostname once, verifies every resolved IP against SSRF policy,
-// and dials the validated literal IP directly to prevent DNS rebinding.
+// DialContext resolves the hostname once under a bounded budget, verifies every resolved IP
+// against SSRF policy, and dials the validated literal IP directly to prevent DNS rebinding.
 func (g *SSRFGuard) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -182,23 +193,27 @@ func (g *SSRFGuard) DialContext(ctx context.Context, network, addr string) (net.
 		return nil, fmt.Errorf("%w: port %s blocked", errInvalidPort, port)
 	}
 
+	dialCtx, cancel := context.WithTimeout(ctx, g.dialBudget)
+	defer cancel()
+
 	// Fast path: literal IP address.
 	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
 		if !g.IsIPAllowed(ip) {
-			return nil, fmt.Errorf("%w: literal ip %s", errBlockedTarget, ip.Unmap())
+			return nil, fmt.Errorf("%w: literal ip", errBlockedTarget)
 		}
+		uip := ip.Unmap()
 		dialNet := "tcp4"
-		if ip.Unmap().Is6() {
+		if uip.Is6() {
 			dialNet = "tcp6"
 		}
-		return g.dialer.DialContext(ctx, dialNet, net.JoinHostPort(ip.Unmap().String(), port))
+		return g.dialFn(dialCtx, dialNet, net.JoinHostPort(uip.String(), port))
 	}
 
 	lookupNet := "ip4"
 	if g.allowIPv6 {
 		lookupNet = "ip"
 	}
-	ips, err := g.resolver.LookupNetIP(ctx, lookupNet, host)
+	ips, err := g.resolver.LookupNetIP(dialCtx, lookupNet, host)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +226,7 @@ func (g *SSRFGuard) DialContext(ctx context.Context, network, addr string) (net.
 	for _, rawIP := range ips {
 		ip := rawIP.Unmap()
 		if !g.IsIPAllowed(ip) {
-			return nil, fmt.Errorf("%w: resolved disallowed ip %s for %s", errBlockedTarget, ip, host)
+			return nil, fmt.Errorf("%w: resolved disallowed ip", errBlockedTarget)
 		}
 		allowed = append(allowed, ip)
 	}
@@ -222,7 +237,7 @@ func (g *SSRFGuard) DialContext(ctx context.Context, network, addr string) (net.
 		if ip.Is6() {
 			dialNet = "tcp6"
 		}
-		conn, dialErr := g.dialer.DialContext(ctx, dialNet, net.JoinHostPort(ip.String(), port))
+		conn, dialErr := g.dialFn(dialCtx, dialNet, net.JoinHostPort(ip.String(), port))
 		if dialErr == nil {
 			return conn, nil
 		}

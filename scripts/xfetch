@@ -20,12 +20,16 @@ if [ -z "$GATEWAY_BASE" ]; then
   echo "xfetch: missing gateway URL (set XFETCH_GATEWAY or create ${SCRIPT_DIR}/xfetch.gateway)" >&2
   exit 1
 fi
+# Strict gateway validation: must be https://<host>[:port] with no path, whitespace, or quotes.
+if [[ ! "$GATEWAY_BASE" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]]; then
+  echo "xfetch: invalid XFETCH_GATEWAY (must be https://<host>[:port]): $GATEWAY_BASE" >&2
+  exit 1
+fi
+
 if [ -z "$TOKEN" ]; then
   echo "xfetch: missing token (set XFETCH_TOKEN or create ${SCRIPT_DIR}/xfetch.token)" >&2
   exit 1
 fi
-
-# Reject unsafe characters in token before writing curl -K config.
 case "$TOKEN" in
   *\"*|*\\*|*$'\n'*|*$'\r'*)
     echo "xfetch: invalid characters in token" >&2
@@ -34,7 +38,7 @@ case "$TOKEN" in
 esac
 
 if [ "$#" -eq 0 ]; then
-  echo "Usage: xfetch [curl-options...] <http(s)://url> [...]" >&2
+  echo "Usage: xfetch [allowed-curl-options...] <http(s)://url>" >&2
   exit 2
 fi
 
@@ -49,13 +53,24 @@ rewrite_url() {
 
 args=()
 url_count=0
-skip_next=0
+expect_val=0
+expect_url_val=0
 after_dd=0
 
 for arg in "$@"; do
-  if [ "$skip_next" -eq 1 ]; then
+  if [ "$expect_val" -eq 1 ]; then
     args+=("$arg")
-    skip_next=0
+    expect_val=0
+    continue
+  fi
+  if [ "$expect_url_val" -eq 1 ]; then
+    if ! rewritten="$(rewrite_url "$arg")"; then
+      echo "xfetch: unsupported URL scheme: $arg" >&2
+      exit 2
+    fi
+    args+=("$rewritten")
+    url_count=$((url_count + 1))
+    expect_url_val=0
     continue
   fi
 
@@ -66,44 +81,56 @@ for arg in "$@"; do
         args+=("$arg")
         continue
         ;;
-      # Strip client-side redirect flags; gateway performs SSRF-checked redirects server-side.
+      # Silently ignore redirect flags; redirects are handled server-side with SSRF checks.
       -L|--location|--location-trusted)
         continue
         ;;
-      # Reject options (including short clusters containing K/x) that could redirect or dump X-Proxy-Token.
-      -K|--config|--config=*|-x|--proxy|--proxy=*|--connect-to|--connect-to=*|--trace|--trace=*|--trace-ascii|--trace-ascii=*|--proto|--proto=*|--proto-redir|--proto-redir=*|-[Kx]*|-[a-zA-Z]*[Kx]*)
-        echo "xfetch: disallowed option: $arg" >&2
-        exit 2
-        ;;
-      --url=https://*| --url=http://*)
-        rewritten="$(rewrite_url "${arg#--url=}")"
-        args+=("--url=${rewritten}")
-        url_count=$((url_count + 1))
-        continue
-        ;;
-      --url=*)
-        echo "xfetch: unsupported URL scheme in $arg" >&2
-        exit 2
-        ;;
-      --url)
+      # Allowlisted zero-value flags.
+      -s|-S|-f|-i|-I|-O|-N|--silent|--show-error|--fail|--fail-with-body|--include|--head|--remote-name|--no-buffer|--compressed)
         args+=("$arg")
         continue
         ;;
-      # Options that take a value argument; never rewrite their value even if it looks like a URL.
-      -H|--header|-d|--data|--data-raw|--data-binary|--data-urlencode|--json|-F|--form|--form-string|-o|--output|--output-dir|-D|--dump-header|-u|--user|-A|--user-agent|-e|--referer|-b|--cookie|-c|--cookie-jar|-X|--request|--connect-timeout|-m|--max-time|-r|--range|-T|--upload-file|-w|--write-out|--cacert|--cert|--key|--resolve|--url-query|--oauth2-bearer)
-        args+=("$arg")
-        skip_next=1
-        continue
-        ;;
-      # Strip 'L' only from safe boolean short-flag clusters (e.g. -sSL, -fsSL, -iL).
-      -[fsSiILv]*)
-        if [[ "$arg" =~ ^-[fsSiIL]+$ && "$arg" == *L* ]]; then
+      # Allowlisted boolean short-flag clusters (stripping L if present, e.g. -fsSL -> -fsS).
+      -[fsSiIONL]*)
+        if [[ "$arg" =~ ^-[fsSiIONL]+$ ]]; then
           cleaned="${arg//L/}"
           if [ "$cleaned" != "-" ]; then
             args+=("$cleaned")
           fi
           continue
         fi
+        echo "xfetch: unsupported option: $arg" >&2
+        exit 2
+        ;;
+      # Allowlisted options taking a separate value argument.
+      -H|--header|-X|--request|-d|--data|--data-raw|--data-binary|--data-urlencode|--json|-F|--form|--form-string|-o|--output|-D|--dump-header|-u|--user|-A|--user-agent|-r|--range|-C|--continue-at|-m|--max-time|--connect-timeout|-w|--write-out|-T|--upload-file)
+        args+=("$arg")
+        expect_val=1
+        continue
+        ;;
+      # Allowlisted long options with inline '=value'.
+      --header=*|--request=*|--data=*|--data-raw=*|--data-binary=*|--data-urlencode=*|--json=*|--form=*|--form-string=*|--output=*|--dump-header=*|--user=*|--user-agent=*|--range=*|--continue-at=*|--max-time=*|--connect-timeout=*|--write-out=*|--upload-file=*)
+        args+=("$arg")
+        continue
+        ;;
+      --url)
+        args+=("$arg")
+        expect_url_val=1
+        continue
+        ;;
+      --url=*)
+        raw_val="${arg#--url=}"
+        if ! rewritten="$(rewrite_url "$raw_val")"; then
+          echo "xfetch: unsupported URL scheme: $raw_val" >&2
+          exit 2
+        fi
+        args+=("--url=${rewritten}")
+        url_count=$((url_count + 1))
+        continue
+        ;;
+      -*)
+        echo "xfetch: unsupported option: $arg" >&2
+        exit 2
         ;;
     esac
   fi
@@ -111,18 +138,25 @@ for arg in "$@"; do
   if rewritten="$(rewrite_url "$arg")"; then
     args+=("$rewritten")
     url_count=$((url_count + 1))
-  elif [[ "$arg" == *"://"* ]]; then
-    echo "xfetch: unsupported URL scheme: $arg" >&2
-    exit 2
   else
-    args+=("$arg")
+    echo "xfetch: expected a single http(s):// URL, got: $arg" >&2
+    exit 2
   fi
 done
 
-if [ "$url_count" -eq 0 ]; then
-  echo "xfetch: no http:// or https:// URL provided" >&2
+if [ "$expect_val" -eq 1 ] || [ "$expect_url_val" -eq 1 ]; then
+  echo "xfetch: missing value for trailing option" >&2
+  exit 2
+fi
+if [ "$url_count" -ne 1 ]; then
+  echo "xfetch: exactly one http:// or https:// URL is required (got $url_count)" >&2
   exit 2
 fi
 
-# Pass token & policy via process substitution config so stdin stays free and token stays out of argv.
-exec curl -sS -K <(printf 'header = "X-Proxy-Token: %s"\nproto = "=https"\nno-location\n' "$TOKEN") "${args[@]}"
+CURL_BIN="${XFETCH_CURL_BIN:-curl}"
+
+# -q MUST be first to disable ~/.curlrc.
+# Token & security policy are passed via process substitution so stdin stays free and token stays out of argv.
+exec "$CURL_BIN" -q -sS \
+  -K <(printf 'header = "X-Proxy-Token: %s"\nproto = "=https"\nno-location\nconnect-timeout = 15\n' "$TOKEN") \
+  "${args[@]}"

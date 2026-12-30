@@ -1,15 +1,24 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"strings"
 	"sync"
+	"time"
+)
+
+var (
+	errTooManyRedirects = errors.New("too many redirects")
+	errInvalidRedirect  = errors.New("invalid redirect location")
+	errBodyTooLarge     = errors.New("request body exceeds limit")
 )
 
 // Hop-by-hop headers removed on both requests and responses per RFC 9110.
@@ -26,20 +35,17 @@ var hopByHopHeaders = map[string]struct{}{
 }
 
 // Inbound gateway / CDN / client privacy headers stripped before forwarding upstream.
+// Prefix rules also strip all X-Forwarded-* and Cf-* headers.
 var strippedInboundHeaders = map[string]struct{}{
-	"Host":              {},
-	"X-Proxy-Token":     {},
-	"Cookie":            {},
-	"Origin":            {},
-	"Referer":           {},
-	"X-Forwarded-For":   {},
-	"X-Forwarded-Host":  {},
-	"X-Forwarded-Proto": {},
-	"X-Forwarded-Port":  {},
-	"X-Real-Ip":         {},
-	"Forwarded":         {},
-	"True-Client-Ip":    {},
-	"Cdn-Loop":          {},
+	"Host":           {},
+	"X-Proxy-Token":  {},
+	"Cookie":         {},
+	"Origin":         {},
+	"Referer":        {},
+	"X-Real-Ip":      {},
+	"Forwarded":      {},
+	"True-Client-Ip": {},
+	"Cdn-Loop":       {},
 }
 
 // Sensitive headers permanently stripped on cross-origin redirects (prevents A->B->A leakage).
@@ -72,17 +78,18 @@ type Gateway struct {
 
 func newGateway(cfg *Config, guard *SSRFGuard) *Gateway {
 	tr := &http.Transport{
-		Proxy:                 nil, // Never read HTTP_PROXY/HTTPS_PROXY from env
-		DialContext:           guard.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   16,
-		MaxConnsPerHost:       32,
-		IdleConnTimeout:       cfg.IdleConnTimeout,
-		TLSHandshakeTimeout:   cfg.TLSHandshakeTimeout,
-		ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
-		ExpectContinueTimeout: 2 * 1e9, // 2s
-		DisableCompression:    true,    // Preserve upstream compression end-to-end
+		Proxy:                  nil, // Never read HTTP_PROXY/HTTPS_PROXY from env
+		DialContext:            guard.DialContext,
+		ForceAttemptHTTP2:      true,
+		MaxIdleConns:           16,
+		MaxIdleConnsPerHost:    4,
+		MaxConnsPerHost:        8,
+		MaxResponseHeaderBytes: 128 << 10, // 128 KiB ceiling for upstream response headers
+		IdleConnTimeout:        cfg.IdleConnTimeout,
+		TLSHandshakeTimeout:    cfg.TLSHandshakeTimeout,
+		ResponseHeaderTimeout:  cfg.ResponseHeaderTimeout,
+		ExpectContinueTimeout:  2 * time.Second,
+		DisableCompression:     true, // Preserve upstream compression end-to-end
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		},
@@ -116,22 +123,25 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	start := time.Now()
 	resp, finalErr := g.doWithControlledRedirects(w, r, plan)
 	if finalErr != nil {
 		var maxBytesErr *http.MaxBytesError
-		if errors.As(finalErr, &maxBytesErr) {
+		if errors.Is(finalErr, errBodyTooLarge) || errors.As(finalErr, &maxBytesErr) {
+			log.Printf("err=body_too_large route=%s method=%s dur=%s", plan.RouteTag, r.Method, time.Since(start).Round(time.Millisecond))
 			http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
 			return
 		}
 		if errors.Is(finalErr, errBlockedTarget) || errors.Is(finalErr, errInvalidPort) {
-			log.Printf("blocked route=%s method=%s err=%v", plan.RouteTag, r.Method, finalErr)
+			log.Printf("err=blocked_target route=%s method=%s dur=%s", plan.RouteTag, r.Method, time.Since(start).Round(time.Millisecond))
 			http.Error(w, "target blocked", http.StatusForbidden)
 			return
 		}
 		if r.Context().Err() != nil {
+			log.Printf("err=client_cancelled route=%s method=%s dur=%s", plan.RouteTag, r.Method, time.Since(start).Round(time.Millisecond))
 			return
 		}
-		log.Printf("upstream_err route=%s method=%s err=%v", plan.RouteTag, r.Method, finalErr)
+		log.Printf("err=%s route=%s method=%s dur=%s", classifyError(finalErr), plan.RouteTag, r.Method, time.Since(start).Round(time.Millisecond))
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
@@ -146,14 +156,33 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = streamCopy(w, resp.Body, isStreamingResponse(resp))
+	written, copyErr := streamCopy(w, resp.Body, isStreamingResponse(resp))
+	if copyErr != nil {
+		if r.Context().Err() != nil {
+			log.Printf("err=client_cancelled route=%s method=%s bytes=%d dur=%s",
+				plan.RouteTag, r.Method, written, time.Since(start).Round(time.Millisecond))
+			return
+		}
+		log.Printf("err=stream_interrupted route=%s method=%s bytes=%d dur=%s",
+			plan.RouteTag, r.Method, written, time.Since(start).Round(time.Millisecond))
+		// Response headers were already flushed; abort the stream so clients do not mistake
+		// a truncated transfer for a clean 200 EOF.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func (g *Gateway) doWithControlledRedirects(w http.ResponseWriter, r *http.Request, plan *RoutePlan) (*http.Response, error) {
 	curURL := cloneURL(plan.TargetURL)
 	method := r.Method
-	canFollow := method == http.MethodGet || method == http.MethodHead
+	canFollow := (method == http.MethodGet || method == http.MethodHead) && g.cfg.MaxRedirects > 0
 	strippedAuth := false
+
+	// Fast-reject known oversized request bodies before dialing upstream.
+	if method != http.MethodGet && method != http.MethodHead && g.cfg.MaxRequestBodyBytes > 0 {
+		if r.ContentLength > g.cfg.MaxRequestBodyBytes {
+			return nil, errBodyTooLarge
+		}
+	}
 
 	for hop := 0; ; hop++ {
 		var body io.ReadCloser
@@ -194,14 +223,14 @@ func (g *Gateway) doWithControlledRedirects(w http.ResponseWriter, r *http.Reque
 		}
 
 		if hop >= g.cfg.MaxRedirects {
-			drainAndClose(resp.Body)
-			return nil, errors.New("too many redirects")
+			_ = resp.Body.Close()
+			return nil, errTooManyRedirects
 		}
 
 		nextURL, parseErr := curURL.Parse(loc)
 		if parseErr != nil {
-			drainAndClose(resp.Body)
-			return nil, errors.New("invalid redirect location")
+			_ = resp.Body.Close()
+			return nil, errInvalidRedirect
 		}
 		nextURL.Scheme = strings.ToLower(nextURL.Scheme)
 		hadUserInfo := nextURL.User != nil
@@ -209,14 +238,14 @@ func (g *Gateway) doWithControlledRedirects(w http.ResponseWriter, r *http.Reque
 
 		// Never allow HTTPS -> HTTP downgrade on redirects.
 		if curURL.Scheme == "https" && nextURL.Scheme != "https" {
-			drainAndClose(resp.Body)
+			_ = resp.Body.Close()
 			return nil, errBlockedTarget
 		}
 
 		// Validate redirect host & strict port policy before dialing.
 		canonHost, _, valErr := ValidateTargetHostPort(nextURL.Scheme, nextURL.Host)
 		if valErr != nil {
-			drainAndClose(resp.Body)
+			_ = resp.Body.Close()
 			return nil, valErr
 		}
 		if strings.Contains(canonHost, ":") {
@@ -230,7 +259,8 @@ func (g *Gateway) doWithControlledRedirects(w http.ResponseWriter, r *http.Reque
 			strippedAuth = true
 		}
 
-		drainAndClose(resp.Body)
+		// Close immediately without unbounded body draining to prevent slow-redirect stalls.
+		_ = resp.Body.Close()
 		curURL = nextURL
 	}
 }
@@ -249,8 +279,8 @@ func copySafeRequestHeaders(dst, src http.Header, strippedAuth bool) {
 		if _, isStripped := strippedInboundHeaders[ck]; isStripped {
 			continue
 		}
-		// Strip all Cloudflare edge/tunnel headers (Cf-Connecting-Ip, Cf-Ray, Cf-Warp-Tag-Id, etc.).
-		if strings.HasPrefix(ck, "Cf-") {
+		// Strip all Cloudflare edge/tunnel and proxy-forwarding prefix headers.
+		if strings.HasPrefix(ck, "Cf-") || strings.HasPrefix(ck, "X-Forwarded-") {
 			continue
 		}
 		dst[ck] = append([]string(nil), vals...)
@@ -311,32 +341,71 @@ func isStreamingResponse(resp *http.Response) bool {
 	return strings.Contains(ct, "text/event-stream") || strings.Contains(ct, "application/x-ndjson")
 }
 
-func streamCopy(w http.ResponseWriter, src io.Reader, flushEachChunk bool) error {
+func streamCopy(w http.ResponseWriter, src io.Reader, flushEachChunk bool) (int64, error) {
 	bufPtr := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufPtr)
 	buf := *bufPtr
 
 	if !flushEachChunk {
-		_, err := io.CopyBuffer(w, src, buf)
-		return err
+		return io.CopyBuffer(w, src, buf)
 	}
 
 	rc := http.NewResponseController(w)
+	var total int64
 	for {
 		n, rErr := src.Read(buf)
 		if n > 0 {
-			if _, wErr := w.Write(buf[:n]); wErr != nil {
-				return wErr
+			wn, wErr := w.Write(buf[:n])
+			total += int64(wn)
+			if wErr != nil {
+				return total, wErr
 			}
-			_ = rc.Flush()
+			if wn != n {
+				return total, io.ErrShortWrite
+			}
+			if fErr := rc.Flush(); fErr != nil && !errors.Is(fErr, http.ErrNotSupported) {
+				return total, fErr
+			}
 		}
 		if rErr != nil {
 			if errors.Is(rErr, io.EOF) {
-				return nil
+				return total, nil
 			}
-			return rErr
+			return total, rErr
 		}
 	}
+}
+
+func classifyError(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, errBlockedTarget), errors.Is(err, errInvalidPort):
+		return "blocked_target"
+	case errors.Is(err, errTooManyRedirects):
+		return "too_many_redirects"
+	case errors.Is(err, errInvalidRedirect):
+		return "invalid_redirect"
+	case errors.Is(err, errBodyTooLarge):
+		return "body_too_large"
+	case errors.Is(err, context.Canceled):
+		return "client_cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_error"
+	}
+	var tlsErr *tls.RecordHeaderError
+	if errors.As(err, &tlsErr) {
+		return "tls_error"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "dial_or_header_timeout"
+	}
+	return "upstream_error"
 }
 
 func parseConnectionTokens(h http.Header) map[string]struct{} {
@@ -391,14 +460,6 @@ func cloneURL(u *url.URL) *url.URL {
 	}
 	c := *u
 	return &c
-}
-
-func drainAndClose(rc io.ReadCloser) {
-	if rc == nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 4096))
-	_ = rc.Close()
 }
 
 func writeStealthNotFound(w http.ResponseWriter) {
